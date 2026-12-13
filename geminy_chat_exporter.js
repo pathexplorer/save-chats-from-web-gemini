@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Chat Exporter
 // @namespace    https://gemini.google.com
-// @version      2.1
+// @version      2.2
 // @description  Export Gemini chats to Markdown with one click or Ctrl+Shift+X hotkey. Auto-scrolls to load all messages, auto-detects chat title for filename.
 // @author       You
 // @match        https://gemini.google.com/app/*
@@ -103,48 +103,136 @@
 
   // --- Scroll to Load All Messages ---
 
-  function scrollToTopAndLoad(callback, maxWaitMs = 20000) {
-    // Find the likely scrollable conversation container
-    const container = document.querySelector(
-      'main, [role="main"], .conversation-container, [class*="conversation"], ' +
-      '.chat-content, [class*="scroll"], .main-content, ' +
-      '.gemini-content, .response-container'
-    );
+  const MESSAGE_SELECTOR = '.conversation-container, message-loop-item';
+
+  // Message turns matching MESSAGE_SELECTOR, dropping any node that wraps
+  // another match (the whole-conversation wrapper would duplicate its items).
+  function selectMessageNodes(root) {
+    const scope = root || document;
+    return Array.from(scope.querySelectorAll(MESSAGE_SELECTOR))
+      .filter(node => !node.querySelector(MESSAGE_SELECTOR));
+  }
+
+  function isScrollableElement(el) {
+    if (!el || el === document.documentElement || el === document.body) return false;
+    if (el.scrollHeight <= el.clientHeight + 4) return false;
+    const overflowY = window.getComputedStyle(el).overflowY;
+    return overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay';
+  }
+
+  // The real scroller on Gemini is a nested element, NOT <main>: picking
+  // 'main' via querySelector made scrollTop=0 a no-op and the export only
+  // ever saw the messages rendered at that moment (the tail of the chat).
+  // So: walk ancestors of the first message, then scan for the tallest
+  // scrollable element that actually contains the messages.
+  function findScrollContainer() {
+    const firstMessage = document.querySelector(MESSAGE_SELECTOR);
+    let ancestor = firstMessage ? firstMessage.parentElement : null;
+    while (ancestor && ancestor !== document.body) {
+      if (isScrollableElement(ancestor)) return ancestor;
+      ancestor = ancestor.parentElement;
+    }
+
+    let best = null;
+    document.querySelectorAll('*').forEach(el => {
+      if (isScrollableElement(el) && el.scrollHeight > (best ? best.scrollHeight : 0)) {
+        best = el;
+      }
+    });
+    if (best) return best;
+
+    const scrolling = document.scrollingElement;
+    return (scrolling && scrolling.scrollHeight > scrolling.clientHeight + 4)
+      ? scrolling
+      : null;
+  }
+
+  // Identity of a turn across renders, for de-duplicating harvest batches.
+  function messageKey(node) {
+    const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+    return text.slice(0, 600) + '\n@@' + text.length + '\n@@' + text.slice(-600);
+  }
+
+  // Gemini virtualizes the list: turns leaving the viewport are removed
+  // from the DOM. Scrolling up therefore harvests each visible batch and
+  // prepends the not-yet-seen ones (chronological order), refreshing the
+  // clones of turns that are still rendered.
+  function mergeMessageBatch(harvested, visibleClones) {
+    const visibleByKey = new Map(visibleClones.map(n => [messageKey(n), n]));
+    const refreshed = harvested.map(node => visibleByKey.get(messageKey(node)) || node);
+    const known = new Set(harvested.map(messageKey));
+    const fresh = visibleClones.filter(n => !known.has(messageKey(n)));
+    return fresh.concat(refreshed);
+  }
+
+  function setScrollTop(el, top) {
+    try {
+      el.scrollTo({ top: top, behavior: 'instant' });  // override CSS smooth scrolling
+    } catch (_) {
+      el.scrollTop = top;
+    }
+    if (el.scrollTop !== top) el.scrollTop = top;
+  }
+
+  function scrollToTopAndLoad(callback, maxWaitMs = 120000) {
+    const container = findScrollContainer();
 
     if (!container) {
       console.warn('[GeminiExporter] Could not find scrollable container; exporting current state.');
-      callback();
+      callback(selectMessageNodes(document).map(n => n.cloneNode(true)));
       return;
     }
 
-    let lastScrollHeight = 0;
+    const previousBehavior = container.style.scrollBehavior;
+    container.style.scrollBehavior = 'auto';
+    const finish = harvested => {
+      container.style.scrollBehavior = previousBehavior;
+      callback(harvested);
+    };
+
+    let harvested = [];
+    const harvest = () => {
+      harvested = mergeMessageBatch(
+        harvested,
+        selectMessageNodes(container).map(n => n.cloneNode(true))
+      );
+    };
+    harvest();  // tail chunk, rendered before any scrolling
+
+    let lastHeight = -1;
+    let lastCount = -1;
     let stableCount = 0;
     const startTime = Date.now();
 
+    // Creep up in viewport-sized steps instead of jumping to 0: the lazy
+    // loader only materializes chunks near the viewport, and a jump (or a
+    // running smooth-scroll animation) can skip past that trigger.
     function scrollStep() {
-      // Scroll to the very top of the container
-      container.scrollTop = 0;
-
-      // Also try scrolling the main window if the container didn't change
-      if (document.scrollingElement) {
-        document.scrollingElement.scrollTop = 0;
-      }
+      harvest();
+      const stepPx = Math.max(300, Math.floor(container.clientHeight * 0.85));
+      setScrollTop(container, Math.max(0, container.scrollTop - stepPx));
 
       setTimeout(() => {
-        const newScrollHeight = container.scrollHeight;
-
-        if (newScrollHeight === lastScrollHeight) {
-          stableCount++;
-          if (stableCount >= 4 || Date.now() - startTime > maxWaitMs) {
-            callback();
-            return;
-          }
-        } else {
+        harvest();
+        const height = container.scrollHeight;
+        const atTop = container.scrollTop <= 4;
+        if (!atTop) {
+          stableCount = 0;  // only count stability once settled at the top
+          lastHeight = height;
+          lastCount = harvested.length;
+        } else if (height !== lastHeight || harvested.length !== lastCount) {
           stableCount = 0;
-          lastScrollHeight = newScrollHeight;
+          lastHeight = height;
+          lastCount = harvested.length;
+        } else {
+          stableCount++;
+        }
+        if ((atTop && stableCount >= 5) || Date.now() - startTime > maxWaitMs) {
+          finish(harvested);
+          return;
         }
         scrollStep();
-      }, 600);
+      }, 400);
     }
 
     scrollStep();
@@ -283,8 +371,12 @@
 
   // --- Main Export Logic ---
 
-  function performExport() {
-    const containers = Array.from(document.querySelectorAll('.conversation-container, message-loop-item'));
+  function performExport(preCollected) {
+    // Prefer clones harvested during the scroll: turns already scrolled
+    // past may have been unmounted from the DOM by the virtualized list.
+    const containers = (preCollected && preCollected.length)
+      ? preCollected
+      : selectMessageNodes(document);
     if (!containers.length) {
       showToast('❌ No conversation blocks found. Are you inside a Gemini chat?', 5000);
       return;
@@ -340,8 +432,8 @@
 
   function exportCurrentChat() {
     showToast('🔄 Loading all messages, please wait...', 20000);
-    scrollToTopAndLoad(() => {
-      performExport();
+    scrollToTopAndLoad(preCollected => {
+      performExport(preCollected);
     });
   }
 
@@ -488,6 +580,10 @@
     showToast: showToast,
     exportCurrentChat: exportCurrentChat,
     performExport: performExport,
+    findScrollContainer: findScrollContainer,
+    selectMessageNodes: selectMessageNodes,
+    mergeMessageBatch: mergeMessageBatch,
+    messageKey: messageKey,
     startZipperAutoExport: startZipperAutoExport,
     createExportButton: createExportButton,
     createZipperButton: createZipperButton

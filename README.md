@@ -35,7 +35,7 @@ One-click export of Gemini conversations to Markdown. Works as of May 2026.
 ## Features
 
 - Converts rich formatting to **GitHub-Flavoured Markdown** (headings, tables, lists, code blocks, quotes, links).
-- **Auto-scroll** loads the entire conversation before exporting — no manual scrolling needed.
+- **Auto-scroll** loads the entire conversation before exporting — no manual scrolling needed. It creeps up in viewport-sized steps and harvests each rendered chunk on the way, because Gemini unmounts turns that leave the viewport (a plain jump to the top would only export the currently rendered tail).
 - **Smart filename** extracted from the sidebar or page title, with illegal characters removed.
 - **Toast notifications** instead of intrusive `alert()` popups.
 - **Zipper mode** for one-click batch processing of dozens of chats.
